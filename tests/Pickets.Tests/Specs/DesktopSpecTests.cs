@@ -37,6 +37,42 @@ namespace Pickets.Tests.Specs
         private const string RecycleBin = "{645FF040-5081-101B-9F08-00AA002F954E}";
         private const string ControlPanel = "{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}";
 
+        [Fact]
+        public void Only_the_real_desktop_above_the_shown_fences_counts_as_show_desktop()
+        {
+            var fences = Enumerable.Range(1, 9).Select(n => new IntPtr(n)).ToArray();
+            var desktop = new IntPtr(10);
+            var otherWorker = new IntPtr(11);
+            var normal = fences.Prepend(otherWorker).Append(desktop);
+            var shown = fences.Prepend(otherWorker).Prepend(desktop);
+
+            Assert.False(ShowDesktopWatcher.DesktopIsAbove(fences, desktop, normal),
+                         "DESK-101 another WorkerW above the fences is not the desktop");
+            Assert.True(ShowDesktopWatcher.DesktopIsAbove(fences, desktop, shown),
+                        "DESK-101 the desktop covers all nine fences after Win+D");
+            Assert.False(ShowDesktopWatcher.DesktopIsAbove(fences, desktop, fences.Skip(1).Prepend(desktop).Prepend(fences[0])),
+                         "DESK-101 a fence is already above the desktop");
+            Assert.False(ShowDesktopWatcher.DesktopIsAbove(fences, desktop, fences),
+                         "DESK-101 don't lift while Explorer is rebuilding the desktop");
+        }
+
+        [Fact]
+        public void Show_desktop_is_checked_even_without_a_foreground_event()
+        {
+            try
+            {
+                ShowDesktopWatcher.Start();
+                var field = typeof(ShowDesktopWatcher).GetField("_check",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                var timer = field?.GetValue(null) as System.Windows.Threading.DispatcherTimer;
+                Assert.True(timer?.IsEnabled == true, "DESK-102 a missed event still gets a foreground check");
+                Assert.Equal(TimeSpan.FromMilliseconds(500), timer!.Interval);
+                ShowDesktopWatcher.Stop();
+                Assert.False(timer.IsEnabled);
+            }
+            finally { ShowDesktopWatcher.Stop(); }
+        }
+
         // ----- Taking over -----
 
         [Fact]
