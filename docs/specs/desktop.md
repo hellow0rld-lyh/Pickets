@@ -174,10 +174,10 @@ and keeps fences in the desktop layer, sharp on every monitor.
 ## Show desktop (Win+D)
 - **DESK-100** On Show desktop (Win+D, or the far corner of the taskbar) the fences stay visible above the shown
   desktop. [manual]
-- **DESK-101** Fences are lifted only when a desktop window (Progman or WorkerW) sits above every fence, not after a
-  plain click on the desktop.
-- **DESK-102** After the desktop comes to the front, Pickets looks up to 8 times, 125 ms apart, since Windows lifts it
-  a moment later. [manual]
+- **DESK-101** Fences are lifted only when the desktop hosting the icons (WorkerW or Progman) sits above every
+  shown fence. A plain desktop click or an unrelated WorkerW window does not lift them.
+- **DESK-102** After the desktop comes forward, Pickets checks again up to 8 times, 125 ms apart. It also checks
+  the foreground every half second so a missed notification cannot leave fences covered or in front of an app.
 - **DESK-103** Lifted fences keep their order among themselves and don't take the focus.
 - **DESK-104** While lifted, clicking a fence keeps them up; anything else coming to the front, the Pickets window
   and its dialogs too, puts them back in the desktop layer, as does quitting. [manual]

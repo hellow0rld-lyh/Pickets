@@ -193,6 +193,13 @@ namespace Pickets
             return _defView;
         }
 
+        // Explorer creates other WorkerW windows too. Use the one that hosts the icon view.
+        internal static IntPtr DesktopHost()
+        {
+            EnsureHandles();
+            return _workerW != IntPtr.Zero ? _workerW : _progman;
+        }
+
         /// <summary>
         /// Conservative, cheap check used from the hook: verifies the window under the cursor is explorer’s desktop.
         /// </summary>
@@ -414,10 +421,8 @@ namespace Pickets
 
         public static void SendToDesktopLayer(IntPtr hwnd)
         {
-            EnsureHandles();
-
             // Place directly above the WorkerW (or Progman if no WorkerW).
-            IntPtr insertAfter = (_workerW != IntPtr.Zero) ? _workerW : _progman;
+            IntPtr insertAfter = DesktopHost();
             if (insertAfter == IntPtr.Zero) return;
 
             SetWindowPos(hwnd, insertAfter, 0, 0, 0, 0,

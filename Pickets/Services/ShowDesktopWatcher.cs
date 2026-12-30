@@ -4,6 +4,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Interop;
+using System.Windows.Threading;
 
 namespace Pickets.Services
 {
@@ -22,19 +23,33 @@ namespace Pickets.Services
 
         private static IntPtr _hook;
         private static WinEventDelegate? _proc; // kept alive while the hook exists
+        private static readonly TimeSpan Soon = TimeSpan.FromMilliseconds(125);
+        private static readonly TimeSpan Fallback = TimeSpan.FromMilliseconds(500);
+        private static DispatcherTimer? _check;
+        private static int _checksLeft;
 
         public static void Start()
         {
-            if (_hook != IntPtr.Zero) return;
+            if (_check != null) return;
             _proc = OnForegroundChanged;
             // Out-of-context events arrive through this (the UI) thread's message loop.
             _hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, _proc,
                                     0, 0, WINEVENT_OUTOFCONTEXT);
+            // Explorer can put the desktop above the fences without a usable foreground event.
+            _check = new DispatcherTimer { Interval = Fallback };
+            _check.Tick += (_, __) =>
+            {
+                if (_checksLeft > 0 && --_checksLeft == 0) _check.Interval = Fallback;
+                CheckScreen();
+            };
+            _check.Start();
         }
 
         public static void Stop()
         {
             _check?.Stop();
+            _check = null;
+            _checksLeft = 0;
             if (_hook != IntPtr.Zero) UnhookWinEvent(_hook);
             _hook = IntPtr.Zero;
             _proc = null;
@@ -44,24 +59,13 @@ namespace Pickets.Services
         private static void OnForegroundChanged(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild,
                                                 uint thread, uint time)
         {
+            if (_check == null) return;
             try
             {
-                if (hwnd == IntPtr.Zero || IsFence(hwnd)) return; // clicking a fence keeps them up
-
-                // Any other window, ours too (the Pickets window, a dialog), puts them back
-                // down, or they'd cover it.
                 if (IsDesktop(hwnd)) CheckSoon();
-                else if (Lifted)
-                {
-                    Lifted = false;
-                    foreach (var f in FenceWindow.AllFences.Where(f => f.IsVisible))
-                    {
-                        DesktopHelper.SetTopmost(new WindowInteropHelper(f).Handle, false);
-                        f.EnsureBottomZOrder();
-                    }
-                }
+                else if (Lifted) CheckScreen();
             }
-            catch { /* never let a stray window event take the app down */ }
+            catch (Exception ex) { (System.Windows.Application.Current as App)?.SafeLog("Following foreground changes", ex); }
         }
 
         /// <summary>
@@ -73,45 +77,45 @@ namespace Pickets.Services
         /// </summary>
         public static void CheckSoon()
         {
-            if (_hook == IntPtr.Zero || Lifted) return;
+            if (_check == null) return;
             var fg = GetForegroundWindow();
             if (!IsDesktop(fg) && !IsFence(fg)) return; // an app is in front: not "Show desktop"
             _checksLeft = 8;
-            _check ??= CreateCheckTimer();
-            _check.Stop();
-            _check.Start();
-            CheckLift();
+            _check.Interval = Soon;
+            CheckScreen();
         }
 
-        private static bool IsFence(IntPtr hwnd) =>
-            FenceWindow.AllFences.Any(f => new WindowInteropHelper(f).Handle == hwnd);
-
-        private static System.Windows.Threading.DispatcherTimer? _check;
-        private static int _checksLeft;
-
-        private static System.Windows.Threading.DispatcherTimer CreateCheckTimer()
+        private static bool IsFence(IntPtr hwnd)
         {
-            var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(125) };
-            timer.Tick += (_, __) =>
-            {
-                if (--_checksLeft <= 0 || Lifted) timer.Stop();
-                CheckLift();
-            };
-            return timer;
+            GetWindowThreadProcessId(hwnd, out var pid);
+            return pid == Environment.ProcessId && FenceWindow.AllFences.Any(f => new WindowInteropHelper(f).Handle == hwnd);
         }
 
-        private static void CheckLift()
+        private static void CheckScreen()
         {
-            var fg = GetForegroundWindow();
-            if (Lifted || !(IsDesktop(fg) || IsFence(fg))) { _check?.Stop(); return; }
-            var fences = FenceWindow.AllFences.Where(f => f.IsVisible)
-                                              .Select(f => new WindowInteropHelper(f).Handle)
-                                              .Where(h => h != IntPtr.Zero).ToList();
-            if (fences.Count > 0 && DesktopIsAbove(fences))
+            try
             {
-                Lift(fences);
-                _check?.Stop();
+                var fg = GetForegroundWindow();
+                if (fg == IntPtr.Zero) return; // between foreground windows
+                if (!IsDesktop(fg) && !IsFence(fg))
+                {
+                    if (!Lifted) return;
+                    Lifted = false;
+                    foreach (var f in FenceWindow.AllFences.Where(f => f.IsVisible))
+                    {
+                        DesktopHelper.SetTopmost(new WindowInteropHelper(f).Handle, false);
+                        f.EnsureBottomZOrder();
+                    }
+                    return;
+                }
+
+                // The shell can cover the fences again even when we already asked to lift them.
+                var fences = FenceWindow.AllFences.Where(f => f.IsVisible)
+                                                  .Select(f => new WindowInteropHelper(f).Handle)
+                                                  .Where(h => h != IntPtr.Zero).ToList();
+                if (fences.Count > 0 && DesktopIsAbove(fences)) Lift(fences);
             }
+            catch (Exception ex) { (System.Windows.Application.Current as App)?.SafeLog("Checking Show desktop", ex); }
         }
 
         private static bool IsDesktop(IntPtr hwnd) => ClassOf(hwnd) is "Progman" or "WorkerW";
@@ -120,12 +124,24 @@ namespace Pickets.Services
         /// click on the desktop (which leaves it at the bottom).</summary>
         internal static bool DesktopIsAbove(ICollection<IntPtr> fences)
         {
-            for (var h = GetTopWindow(IntPtr.Zero); h != IntPtr.Zero; h = GetWindow(h, GW_HWNDNEXT))
+            var desktop = DesktopHelper.DesktopHost();
+            return desktop != IntPtr.Zero && IsWindowVisible(desktop) && DesktopIsAbove(fences, desktop, WindowsInOrder());
+        }
+
+        internal static bool DesktopIsAbove(ICollection<IntPtr> fences, IntPtr desktop, IEnumerable<IntPtr> order)
+        {
+            foreach (var h in order)
             {
                 if (fences.Contains(h)) return false;
-                if (IsWindowVisible(h) && IsDesktop(h)) return true;
+                if (h == desktop) return true;
             }
             return false;
+        }
+
+        private static IEnumerable<IntPtr> WindowsInOrder()
+        {
+            for (var h = GetTopWindow(IntPtr.Zero); h != IntPtr.Zero; h = GetWindow(h, GW_HWNDNEXT))
+                yield return h;
         }
 
         /// <summary>Puts the fences above the shown desktop, keeping their order among themselves.</summary>
@@ -145,8 +161,11 @@ namespace Pickets.Services
         private static List<IntPtr> ZOrder(ICollection<IntPtr> windows)
         {
             var list = new List<IntPtr>();
-            for (var h = GetTopWindow(IntPtr.Zero); h != IntPtr.Zero && list.Count < windows.Count; h = GetWindow(h, GW_HWNDNEXT))
+            foreach (var h in WindowsInOrder())
+            {
                 if (windows.Contains(h)) list.Add(h);
+                if (list.Count == windows.Count) break;
+            }
             return list; // top first
         }
 
